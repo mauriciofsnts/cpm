@@ -2,7 +2,8 @@
 //
 // A profile is just a Claude config directory (what CLAUDE_CONFIG_DIR points
 // to). Profiles are registered as entries under ~/.config/cpm/profiles/, each
-// one a symlink (or a real directory) named after the profile.
+// one named after the profile and either a small text file holding the config
+// dir's path, a real directory, or (from older versions) a symlink.
 //
 // Resolution order for the active profile:
 //  1. $CPM_PROFILE
@@ -22,15 +23,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
-	"syscall"
 )
 
 const (
 	profileFile = ".claude-profile"
 	envProfile  = "CPM_PROFILE"
 	envBin      = "CPM_CLAUDE_BIN"
+	envConfig   = "CLAUDE_CONFIG_DIR"
 )
 
 // Files copied when creating a profile with --from.
@@ -90,7 +92,8 @@ usage:
   cpm which                    show the profile resolved for the cwd and where it came from
   cpm dir [name]               print the config dir of a profile (default: active one)
   cpm run [claude args...]     exec claude with CLAUDE_CONFIG_DIR set to the active profile
-  cpm shell [zsh|bash|fish]    print a 'claude' shell function that goes through 'cpm run'
+  cpm shell [zsh|bash|fish|pwsh]
+                               print a 'claude' shell function that goes through 'cpm run'
 
 env:
   CPM_PROFILE      force a profile
@@ -122,13 +125,23 @@ func validName(name string) error {
 }
 
 // profileDir returns the resolved config directory for a registered profile.
+// The entry under profiles/ is a pointer file (its content is the config dir),
+// a real directory, or a symlink to the config dir.
 func profileDir(name string) (string, error) {
 	if err := validName(name); err != nil {
 		return "", err
 	}
 	p := profilePath(name)
-	if _, err := os.Lstat(p); err != nil {
+	st, err := os.Lstat(p)
+	if err != nil {
 		return "", fmt.Errorf("profile %q not found (run 'cpm add %s <dir>')", name, name)
+	}
+	if st.Mode().IsRegular() {
+		target := readTrim(p)
+		if target == "" {
+			return "", fmt.Errorf("profile %q: %s is empty", name, p)
+		}
+		p = target
 	}
 	real, err := filepath.EvalSymlinks(p)
 	if err != nil {
@@ -232,13 +245,35 @@ func writeDirRules(rules []dirRule) error {
 func matchDirRule(cwd string) (name, path string) {
 	best := -1
 	for _, r := range readDirRules() {
-		if cwd == r.path || strings.HasPrefix(cwd, strings.TrimSuffix(r.path, "/")+"/") {
-			if len(r.path) > best {
-				best, name, path = len(r.path), r.name, r.path
+		if within(cwd, r.path) {
+			if l := len(filepath.Clean(r.path)); l > best {
+				best, name, path = l, r.name, r.path
 			}
 		}
 	}
 	return name, path
+}
+
+// samePath compares two cleaned paths the way the OS does: case-insensitively
+// on Windows, exactly everywhere else.
+func samePath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// within reports whether p is root or lies somewhere below it.
+func within(p, root string) bool {
+	p, root = filepath.Clean(p), filepath.Clean(root)
+	if samePath(p, root) {
+		return true
+	}
+	sep := string(filepath.Separator)
+	if !strings.HasSuffix(root, sep) {
+		root += sep
+	}
+	return len(p) > len(root) && samePath(p[:len(root)], root)
 }
 
 // ---------- commands ----------
@@ -343,7 +378,7 @@ func add(args []string) error {
 		if err := os.MkdirAll(abs, 0o700); err != nil {
 			return err
 		}
-		if err := os.Symlink(abs, target); err != nil {
+		if err := os.WriteFile(target, []byte(abs+"\n"), 0o644); err != nil {
 			return err
 		}
 		target = abs
@@ -370,7 +405,7 @@ func add(args []string) error {
 }
 
 func expandHome(p string) string {
-	if p == "~" || strings.HasPrefix(p, "~/") {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~"+string(filepath.Separator)) {
 		h, _ := os.UserHomeDir()
 		return filepath.Join(h, p[1:])
 	}
@@ -425,7 +460,7 @@ func remove(args []string) error {
 	if err != nil {
 		return fmt.Errorf("profile %q not found", name)
 	}
-	if st.Mode()&os.ModeSymlink == 0 {
+	if st.IsDir() {
 		return fmt.Errorf("%q is a real directory at %s; delete it yourself if you really want to lose that login", name, p)
 	}
 	if err := os.Remove(p); err != nil {
@@ -461,7 +496,7 @@ func use(args []string) error {
 		if err := pinDir(name, abs); err != nil {
 			return err
 		}
-		fmt.Printf("%s/** -> %q (stored in %s)\n", abs, name, dirsFile())
+		fmt.Printf("%s -> %q (stored in %s)\n", filepath.Join(abs, "**"), name, dirsFile())
 	case rest[0] == "--local" && len(rest) == 1:
 		if err := os.WriteFile(profileFile, []byte(name+"\n"), 0o644); err != nil {
 			return err
@@ -487,7 +522,7 @@ func pinDir(name, abs string) error {
 	rules := readDirRules()
 	kept := rules[:0]
 	for _, r := range rules {
-		if r.path != abs {
+		if !samePath(filepath.Clean(r.path), filepath.Clean(abs)) {
 			kept = append(kept, r)
 		}
 	}
@@ -543,12 +578,28 @@ func execClaude(args []string) error {
 			return errors.New("claude binary not found in PATH (set " + envBin + ")")
 		}
 	}
-	env := append(os.Environ(), "CLAUDE_CONFIG_DIR="+d)
-	return syscall.Exec(bin, append([]string{"claude"}, args...), env)
+	return execBin(bin, args, setEnv(os.Environ(), envConfig, d))
+}
+
+// setEnv returns env with key set to val, dropping any earlier value so the
+// child cannot pick up a stale one. Keys are case-insensitive on Windows.
+func setEnv(env []string, key, val string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if k == key || (runtime.GOOS == "windows" && strings.EqualFold(k, key)) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, key+"="+val)
 }
 
 func shell(args []string) error {
 	sh := "zsh"
+	if runtime.GOOS == "windows" {
+		sh = "pwsh"
+	}
 	if len(args) > 0 {
 		sh = args[0]
 	}
@@ -557,6 +608,8 @@ func shell(args []string) error {
 		fmt.Print("claude() { cpm run \"$@\"; }\n")
 	case "fish":
 		fmt.Print("function claude; cpm run $argv; end\n")
+	case "pwsh", "powershell":
+		fmt.Print("function claude { cpm run @args }\n")
 	default:
 		return fmt.Errorf("unsupported shell %q", sh)
 	}

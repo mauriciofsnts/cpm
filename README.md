@@ -13,6 +13,19 @@ go build -ldflags="-s -w" -o ~/.local/bin/cpm .
 echo 'claude() { cpm run "$@"; }' >> ~/.zshrc   # or: eval "$(cpm shell)"
 ```
 
+### Windows
+
+```powershell
+go build -ldflags="-s -w" -o $HOME\.local\bin\cpm.exe .   # make sure that dir is on PATH
+Add-Content $PROFILE 'cpm shell pwsh | Out-String | Invoke-Expression'
+```
+
+Git Bash works with the `bash` wrapper above. Windows has no `exec`, so there
+`cpm run` starts `claude` as a child process, passes the console through and
+exits with its status. Prefer the native `claude.exe` installer over the npm
+`claude.cmd` shim: batch files re-parse their arguments through `cmd.exe`, so
+arguments with characters like `&`, `|` or `%` may not arrive intact.
+
 ## Setup
 
 ```sh
@@ -53,7 +66,10 @@ that profile only.
 | `cpm which` | resolved profile for the cwd and its source |
 | `cpm dir [name]` | print a profile's config dir |
 | `cpm run [args]` | exec `claude` with the right `CLAUDE_CONFIG_DIR` |
-| `cpm shell [zsh\|bash\|fish]` | print the `claude` wrapper function |
+| `cpm shell [zsh\|bash\|fish\|pwsh]` | print the `claude` wrapper function |
 
-State lives in `~/.config/cpm/`: `profiles/<name>` symlinks, `default`, `dirs`.
-No config format to learn, edit it with `ls`, `ln` and `echo`.
+State lives in `~/.config/cpm/` (also on Windows, under `%USERPROFILE%`):
+`profiles/<name>` files holding each config dir's path, `default`, `dirs`.
+No config format to learn, edit it with `ls`, `cat` and `echo`. Symlinks under
+`profiles/` from older versions keep working. On Windows, directory rules
+match case-insensitively and accept either slash.
